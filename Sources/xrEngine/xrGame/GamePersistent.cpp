@@ -37,8 +37,27 @@
 	static	void	ode_free	(void *ptr, size_t size)					{ return xr_free(ptr);				}
 #endif // DEBUG_MEMORY_MANAGER
 
+static bool rain_is_vegetation_material(u16 material_idx)
+{
+	if (material_idx >= GMLib.CountMaterial())
+		return false;
+
+	const SGameMtl* material = GMLib.GetMaterialByIdx(material_idx);
+	if (!material)
+		return false;
+
+	LPCSTR material_name = *material->m_Name;
+	if (!material_name || !material_name[0])
+		return false;
+
+	return (0 == stricmp(material_name, "materials\\bush")) ||
+		(0 == stricmp(material_name, "materials\\bush_sux")) ||
+		(0 == stricmp(material_name, "materials\\tree_trunk"));
+}
+
 CGamePersistent::CGamePersistent(void)
 {
+	g_rain_vegetation_material_callback = &rain_is_vegetation_material;
 	m_game_params.m_e_game_type	= GAME_ANY;
 	ambient_sound_next_time		= 0;
 	ambient_effect_next_time	= 0;
@@ -84,6 +103,8 @@ CGamePersistent::CGamePersistent(void)
 
 CGamePersistent::~CGamePersistent(void)
 {	
+	if (g_rain_vegetation_material_callback == &rain_is_vegetation_material)
+		g_rain_vegetation_material_callback = nullptr;
 	CWeaponHUD::DestroySharedContainer();
 	FS.r_close					(pDemoFile);
 	Device.seqFrame.Remove		(this);
@@ -458,6 +479,7 @@ float CGamePersistent::MtlTransparent(u32 mtl_idx)
 {
 	return GMLib.GetMaterialByIdx((u16)mtl_idx)->fVisTransparencyFactor;
 }
+
 static BOOL bRestorePause	= FALSE;
 static BOOL bEntryFlag		= TRUE;
 

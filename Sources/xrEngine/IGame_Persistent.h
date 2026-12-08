@@ -97,6 +97,7 @@ public:
 	{return 1.f;}
 #endif
 
+
 	IGame_Persistent				();
 	virtual ~IGame_Persistent		();
 
@@ -119,6 +120,11 @@ public:
 	virtual	bool	IsActive						()													=0; 
 	virtual void	DestroyInternal					(bool bForce)										=0;
 };
+
+// Optional callback implemented by xrGame. Kept outside IGame_Persistent
+// to avoid changing the shared interface vtable between xrEngine and xrGame.
+typedef bool (*rain_vegetation_material_callback)(u16 material_idx);
+extern ENGINE_API rain_vegetation_material_callback g_rain_vegetation_material_callback;
 
 extern ENGINE_API	bool g_dedicated_server;
 extern ENGINE_API	IGame_Persistent*	g_pGamePersistent;

@@ -12,7 +12,12 @@
 	#include "igame_level.h"
 	#include "xr_area.h"
 	#include "xr_object.h"
+	#include "FBasicVisual.h"
+	#include "Fmesh.h"
 #endif
+
+// Registered by xrGame; this callback avoids adding virtual methods to IGame_Persistent.
+ENGINE_API rain_vegetation_material_callback g_rain_vegetation_material_callback = nullptr;
 
 static const int	max_desired_items	= 2500;
 static const float	source_radius		= 12.5f;
@@ -26,6 +31,18 @@ static const float	drop_max_angle		= deg2rad(10.f);
 static const float	drop_max_wind_vel	= 20.0f;
 static const float	drop_speed_min		= 40.f;
 static const float	drop_speed_max		= 80.f;
+
+// Rain sound cover detection. Tree visuals and static tree collision materials are ignored.
+// Roofs and other solid building geometry remain valid blockers.
+static const float	rain_roof_probe_distance	= 3.5f;
+
+// Underground attenuation. The upward probe starts at 8 m, and rain reaches zero by 10 m.
+// Adjust rain_depth_fade_end to tune the maximum depth for testing.
+static const float	rain_depth_probe_height	= 8.f;
+static const float	rain_depth_fade_end		= 10.f;
+static const float	rain_depth_probe_range	= 100.f;
+static const float	rain_depth_fade_in_time	= 3.0f;
+static const float	rain_depth_fade_out_time	= 1.5f;
 
 const int	max_particles		= 1000;
 const int	particles_cache		= 400;
@@ -43,6 +60,7 @@ CEffect_Rain::CEffect_Rain()
 	snd_Ambient.create				("ambient\\rain",st_Effect,sg_Undefined);
 	snd_AmbientInside.create		("ambient\\rain_inside",st_Effect,sg_Undefined);
 	inside_mix					= 0.f;
+	depth_sound_mix				= 1.f;
 
 	IReader*	F					= FS.r_open("$game_meshes$","dm\\rain.dm"); 
 	VERIFY3							(F,"Can't open file.","dm\\rain.dm");
@@ -93,16 +111,77 @@ void	CEffect_Rain::Born		(Item& dest, float radius)
 
 BOOL CEffect_Rain::RayPick(const Fvector& s, const Fvector& d, float& range, collide::rq_target tgt)
 {
-	BOOL bRes 			= TRUE;
+	BOOL bRes = TRUE;
 #ifdef _EDITOR
-    Tools->RayPick		(s,d,range);
+    Tools->RayPick(s, d, range);
 #else
-	collide::rq_result	RQ;
-	CObject* E 			= g_pGameLevel->CurrentViewEntity();
-	bRes 				= g_pGameLevel->ObjectSpace.RayPick( s,d,range,tgt,RQ,E);	
-    if (bRes) range 	= RQ.range;
+	collide::rq_result RQ;
+	CObject* E = g_pGameLevel->CurrentViewEntity();
+	bRes = g_pGameLevel->ObjectSpace.RayPick(s, d, range, tgt, RQ, E);
+    if (bRes) range = RQ.range;
 #endif
     return bRes;
+}
+
+// Rain cover queries ignore tree-type visuals, but continue along the same ray
+// so a real roof behind a tree canopy can still be detected.
+BOOL CEffect_Rain::RayPickCover(const Fvector& s, const Fvector& d, float& range, collide::rq_target tgt)
+{
+#ifdef _EDITOR
+	return RayPick(s, d, range, tgt);
+#else
+	if (!g_pGameLevel)
+		return FALSE;
+
+	Fvector ray_start = s;
+	float remaining = range;
+	float travelled = 0.f;
+	CObject* ignore_object = g_pGameLevel->CurrentViewEntity();
+
+	// There may be several overlapping tree collision proxies along the ray.
+	for (u32 hit_index = 0; hit_index < 32 && remaining > EPS_L; ++hit_index)
+	{
+		collide::rq_result RQ;
+		if (!g_pGameLevel->ObjectSpace.RayPick(ray_start, d, remaining, tgt, RQ, ignore_object))
+			return FALSE;
+
+		bool vegetation_hit = false;
+
+		// Dynamic tree objects can be identified by their render-visual type.
+		if (RQ.O && RQ.O->Visual())
+		{
+			const u32 visual_type = RQ.O->Visual()->Type;
+			vegetation_hit = (visual_type == MT_TREE_ST || visual_type == MT_TREE_PM);
+		}
+		// Static level CFORM hits have no CObject/visual pointer. Their CDB triangle
+		// stores a game-material index, which is resolved inside xrGame through
+		// IGame_Persistent (Rain.cpp must not link directly to GMLib).
+		else if (RQ.element >= 0 && g_pGamePersistent)
+		{
+			CDB::TRI* static_tris = g_pGameLevel->ObjectSpace.GetStaticTris();
+			if (static_tris)
+				if (g_rain_vegetation_material_callback)
+					vegetation_hit = g_rain_vegetation_material_callback((u16)static_tris[RQ.element].material);
+		}
+
+		if (vegetation_hit)
+		{
+			const float skip_distance = RQ.range + 0.05f;
+			if (skip_distance >= remaining)
+				return FALSE;
+
+			ray_start.mad(ray_start, d, skip_distance);
+			remaining -= skip_distance;
+			travelled += skip_distance;
+			continue;
+		}
+
+		range = travelled + RQ.range;
+		return TRUE;
+	}
+
+	return FALSE;
+#endif
 }
 
 void CEffect_Rain::RenewItem(Item& dest, float height, BOOL bHit)
@@ -149,13 +228,13 @@ void	CEffect_Rain::OnFrame	()
 			snd_Ambient.stop	();
 			snd_AmbientInside.stop();
 			inside_mix = 0.f;
+			depth_sound_mix = 1.f;
 			return;
 		}
 		break;
 	}
 
-	// Detect a solid obstruction directly above the camera (roof/overhang).
-	// Start slightly above the camera to avoid touching the floor or player geometry.	
+	// Detect a real roof/overhang, ignoring tree visuals and their collision proxies.
 #ifndef _EDITOR
 	under_roof = FALSE;
 	if (g_pGameLevel)
@@ -164,26 +243,63 @@ void	CEffect_Rain::OnFrame	()
 		ray_start.y += 0.35f;
 		Fvector ray_dir;
 		ray_dir.set(0.f, 1.f, 0.f);
-		float ray_range = 3.5f;
-		under_roof = RayPick(ray_start, ray_dir, ray_range, collide::rqtBoth);
+		float ray_range = rain_roof_probe_distance;
+		under_roof = RayPickCover(ray_start, ray_dir, ray_range, collide::rqtBoth);
 	}
 #endif
 
-	// Smoothly crossfade between outdoor rain and rain hitting a roof.
+	// Keep the original immediate smooth crossfade. Vegetation is filtered by type,
+	// so no artificial confirmation delay is necessary.
 	float target_inside = under_roof ? 1.f : 0.f;
 	float blend_step = Device.fTimeDelta * 1.5f;
 	if (inside_mix < target_inside) inside_mix = _min(target_inside, inside_mix + blend_step);
 	else if (inside_mix > target_inside) inside_mix = _max(target_inside, inside_mix - blend_step);
+
+	// Fade both rain layers when the camera is deeply below a solid surface.
+	// The probe starts above typical low roofs; tree visuals are filtered by type.
+	// A solid surface higher than this remains a valid underground-cover hit.
+	float target_depth_sound_factor = 1.f;
+#ifndef _EDITOR
+	if (g_pGameLevel)
+	{
+		Fvector depth_start = Device.vCameraPosition;
+		depth_start.y += rain_depth_probe_height;
+		Fvector depth_dir;
+		depth_dir.set(0.f, 1.f, 0.f);
+		float depth_range = rain_depth_probe_range;
+		if (RayPick(depth_start, depth_dir, depth_range, collide::rqtBoth))
+		{
+			float covered_depth = rain_depth_probe_height + depth_range;
+			float fade = (covered_depth - rain_depth_probe_height) / (rain_depth_fade_end - rain_depth_probe_height);
+			clamp(fade, 0.f, 1.f);
+			// Smoothstep keeps the volume change gradual at both ends.
+			fade = fade * fade * (3.f - 2.f * fade);
+			target_depth_sound_factor = 1.f - fade;
+		}
+	}
+#endif
+
+	// Smooth the deep-underground fade as well, so entering/leaving a tunnel
+	// never produces an abrupt volume step.
+	float depth_blend_time = (target_depth_sound_factor < depth_sound_mix) ? rain_depth_fade_in_time : rain_depth_fade_out_time;
+	float depth_blend_step = _min(1.f, Device.fTimeDelta / depth_blend_time);
+	if (depth_sound_mix > target_depth_sound_factor)
+		depth_sound_mix = _max(target_depth_sound_factor, depth_sound_mix - depth_blend_step);
+	else if (depth_sound_mix < target_depth_sound_factor)
+		depth_sound_mix = _min(target_depth_sound_factor, depth_sound_mix + depth_blend_step);
+
+	float rain_sound_volume = factor * hemi_factor * depth_sound_mix;
 	if (snd_Ambient._feedback()){
 		Fvector sndP;
 		sndP.mad(Device.vCameraPosition,Fvector().set(0,1,0),source_offset);
 		snd_Ambient.set_position(sndP);
-		snd_Ambient.set_volume(1.1f*factor*hemi_factor*(1.f-inside_mix));
+		snd_Ambient.set_volume(1.1f * rain_sound_volume * (1.f - inside_mix));
 	}
 	if (snd_AmbientInside._feedback()){
 		snd_AmbientInside.set_position(Device.vCameraPosition);
-		snd_AmbientInside.set_volume(1.1f*factor*hemi_factor*inside_mix);
+		snd_AmbientInside.set_volume(1.1f * rain_sound_volume * inside_mix);
 	}
+
 }
 
 //#include "xr_input.h"

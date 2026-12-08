@@ -64,6 +64,7 @@ private:
 	ref_sound						snd_Ambient;
 	ref_sound						snd_AmbientInside;
 	float						inside_mix;
+	float						depth_sound_mix;
 	BOOL						under_roof;
 	// Utilities
 	void							p_create		();
@@ -79,6 +80,7 @@ private:
 	void							Born			(Item& dest, float radius);
 	void							Hit				(Fvector& pos);
 	BOOL							RayPick			(const Fvector& s, const Fvector& d, float& range, collide::rq_target tgt);
+	BOOL						RayPickCover	(const Fvector& s, const Fvector& d, float& range, collide::rq_target tgt);
 	void							RenewItem		(Item& dest, float height, BOOL bHit);
 public:
 									CEffect_Rain	();
